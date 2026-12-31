@@ -1,0 +1,417 @@
+/// Pre-analyzed single-pattern `GlobMatcher` (fast literal/prefix/suffix/extension
+/// rejection) and multi-pattern include/exclude `GlobSet` built on the same
+/// zero-allocation `glob_match` engine.
+namespace glob_match
+
+/// Pre-analyzed glob pattern with fast literal, prefix, suffix, and minimum-length
+/// rejection while preserving 100% semantic parity with `glob_match`.
+///
+/// Matching (`is_match`, `is_match_bytes`, `captures_into`) performs zero heap
+/// allocations (`@budget(max_heap_allocs: 0)`).
+@derive(Eq, Show)
+pub struct GlobMatcher {
+    priv pat: str
+    priv body_start: u64
+    priv prefix_end: u64
+    priv suffix_start: u64
+    priv min_len: u64
+    priv negated: bool
+    priv exact: bool
+    priv has_braces_flag: bool
+    priv fast_suffix: bool
+}
+
+/// Compile and pre-analyze a glob pattern into a reusable `GlobMatcher`.
+pub fn GlobMatcher.compile(pattern: str) -> GlobMatcher {
+    let pat: str = pattern.clone()
+    let b: [u8] = pat
+    let n: u64 = b.len()
+
+    let body_start: u64 = 0u64
+    let negated: bool = false
+    while body_start < n && b[body_start] == 0x21u8 {
+        negated = !negated
+        body_start += 1u64
+    }
+
+    // Find literal prefix end (before first unescaped '*', '?', '[', '{', '\\').
+    let prefix_end: u64 = body_start
+    while prefix_end < n {
+        let c: u8 = b[prefix_end]
+        if c == 0x2Au8 || c == 0x3Fu8 || c == 0x5Bu8 || c == 0x7Bu8 || c == 0x5Cu8 {
+            break
+        }
+        prefix_end += 1u64
+    }
+
+    let exact: bool = prefix_end == n
+    if exact {
+        return GlobMatcher {
+            pat: pat,
+            body_start: body_start,
+            prefix_end: prefix_end,
+            suffix_start: body_start,
+            min_len: n - body_start,
+            negated: negated,
+            exact: true,
+            has_braces_flag: false,
+            fast_suffix: false,
+        }
+    }
+
+    // Single linear pass to analyze braces, brackets, escapes, and safe trailing literal suffix.
+    let brace_depth: u64 = 0u64
+    let max_brace_depth: u64 = 0u64
+    let in_brackets: bool = false
+    let first_in_bracket: bool = false
+    let has_braces_flag: bool = false
+    let has_invalid: bool = false
+    let suffix_start: u64 = n
+    let prev_was_star: bool = false
+
+    let i: u64 = body_start
+    while i < n {
+        let c: u8 = b[i]
+        if in_brackets {
+            if c == 0x5Cu8 {
+                if i + 1u64 >= n {
+                    has_invalid = true
+                    break
+                }
+                i += 1u64 + utf8_char_width(b, i + 1u64)
+                first_in_bracket = false
+                continue
+            }
+            if !first_in_bracket && c == 0x5Du8 {
+                in_brackets = false
+                suffix_start = i + 1u64
+                prev_was_star = false
+                i += 1u64
+                continue
+            }
+            first_in_bracket = false
+            i += 1u64
+            continue
+        }
+
+        if c == 0x5Cu8 {
+            if i + 1u64 >= n {
+                has_invalid = true
+                break
+            }
+            let step: u64 = 1u64 + utf8_char_width(b, i + 1u64)
+            suffix_start = i + step
+            prev_was_star = false
+            i += step
+            continue
+        } else if c == 0x5Bu8 {
+            in_brackets = true
+            first_in_bracket = true
+            if i + 1u64 < n && (b[i + 1u64] == 0x5Eu8 || b[i + 1u64] == 0x21u8) {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            suffix_start = n
+            prev_was_star = false
+            continue
+        } else if c == 0x7Bu8 {
+            has_braces_flag = true
+            brace_depth += 1u64
+            if brace_depth > max_brace_depth {
+                max_brace_depth = brace_depth
+            }
+            suffix_start = n
+            prev_was_star = false
+        } else if c == 0x7Du8 && brace_depth > 0u64 {
+            brace_depth -= 1u64
+            suffix_start = if brace_depth == 0u64 { i + 1u64 } else { n }
+            prev_was_star = false
+        } else if c == 0x2Au8 {
+            suffix_start = i + 1u64
+            prev_was_star = true
+        } else if c == 0x3Fu8 {
+            suffix_start = i + 1u64
+            prev_was_star = false
+        } else if brace_depth > 0u64 {
+            suffix_start = n
+            prev_was_star = false
+        } else {
+            // Outside braces and brackets: plain literal byte.
+            // A '/' immediately following '*' (i.e. '**/' optional segment) cannot be in suffix.
+            if c == 0x2Fu8 && prev_was_star {
+                suffix_start = i + 1u64
+            }
+            prev_was_star = false
+        }
+        i += 1u64
+    }
+
+    if brace_depth != 0u64 || in_brackets || max_brace_depth > MAX_BRACES {
+        has_invalid = true
+    }
+
+    // Only enable fast suffix/min_len rejection when proven 100% sound against invalid-pattern rules.
+    let fast_suffix: bool = !has_invalid && suffix_start < n && (!negated || !has_braces_flag)
+    if !fast_suffix {
+        suffix_start = n
+    }
+
+    let prefix_len: u64 = prefix_end - body_start
+    let suffix_len: u64 = n - suffix_start
+    let min_len: u64 = if fast_suffix && prefix_end <= suffix_start {
+        prefix_len + suffix_len
+    } else {
+        prefix_len
+    }
+
+    GlobMatcher {
+        pat: pat,
+        body_start: body_start,
+        prefix_end: prefix_end,
+        suffix_start: suffix_start,
+        min_len: min_len,
+        negated: negated,
+        exact: false,
+        has_braces_flag: has_braces_flag,
+        fast_suffix: fast_suffix,
+    }
+}
+
+/// Borrow the original pattern string.
+@inline(always)
+pub fn GlobMatcher.pattern(m: GlobMatcher) -> view str {
+    m.pat[0u64..m.pat.len()]
+}
+
+/// True if the pattern has an odd number of leading `!` negation prefixes.
+@inline(always)
+pub fn GlobMatcher.is_negated(m: GlobMatcher) -> bool {
+    m.negated
+}
+
+/// True if the pattern contains no glob metacharacters (pure exact literal match).
+@inline(always)
+pub fn GlobMatcher.is_exact(m: GlobMatcher) -> bool {
+    m.exact
+}
+
+/// True if the pattern contains `{...}` brace alternation.
+@inline(always)
+pub fn GlobMatcher.has_braces(m: GlobMatcher) -> bool {
+    m.has_braces_flag
+}
+
+/// Borrow the pre-analyzed literal prefix (before the first metacharacter).
+@inline(always)
+pub fn GlobMatcher.literal_prefix(m: GlobMatcher) -> view str {
+    m.pat[m.body_start..m.prefix_end]
+}
+
+/// Borrow the pre-analyzed literal suffix (e.g. `".tsx"` in `"**/*.tsx"`), or `""`
+/// when no fast literal suffix applies.
+@inline(always)
+pub fn GlobMatcher.literal_suffix(m: GlobMatcher) -> view str {
+    m.pat[m.suffix_start..m.pat.len()]
+}
+
+/// Minimum input byte length required for a non-negated match.
+@inline(always)
+pub fn GlobMatcher.min_len(m: GlobMatcher) -> u64 {
+    m.min_len
+}
+
+/// Match raw byte slice `input` against this pre-analyzed matcher with zero heap allocations.
+pub fn GlobMatcher.is_match_bytes(m: GlobMatcher, input: [u8]) -> bool {
+    let pb: [u8] = m.pat
+    let plen: u64 = input.len()
+    let pat_len: u64 = pb.len()
+
+    if m.exact {
+        let eq: bool = std.bytes.eq(pb[m.body_start..pat_len], input)
+        return eq != m.negated
+    }
+
+    // Minimum length check (sound for prefix_len and verified suffix_len).
+    if plen < m.min_len {
+        return m.negated
+    }
+
+    // Fast literal prefix rejection (always sound before first metacharacter).
+    let prefix_len: u64 = m.prefix_end - m.body_start
+    if prefix_len > 0u64 && !std.bytes.eq(pb[m.body_start..m.prefix_end], input[0u64..prefix_len]) {
+        return m.negated
+    }
+
+    // Fast literal suffix rejection (e.g. extension ".ts" or filename "needle.txt").
+    if m.fast_suffix {
+        let suffix_len: u64 = pat_len - m.suffix_start
+        if !std.bytes.eq(pb[m.suffix_start..pat_len], input[plen - suffix_len..plen]) {
+            return m.negated
+        }
+    }
+
+    match_bool_from(pb, input, m.prefix_end, prefix_len, m.negated)
+}
+
+/// Match UTF-8 `input` against this pre-analyzed matcher with zero heap allocations.
+@inline(always)
+pub fn GlobMatcher.is_match(m: GlobMatcher, input: str) -> bool {
+    let ib: [u8] = input
+    m.is_match_bytes(ib)
+}
+
+/// Match raw byte slice `input` and write captures into `out` with zero heap allocations.
+@inline(always)
+pub fn GlobMatcher.captures_into(m: GlobMatcher, input: [u8], mut out: [Capture]) -> Option<u64> {
+    let pb: [u8] = m.pat
+    glob_match_captures_into(pb, input, mut out)
+}
+
+/// Match UTF-8 `input` and return owned capture spans on match.
+@inline(always)
+pub fn GlobMatcher.captures(m: GlobMatcher, input: str) -> Option<Vec<Capture>> {
+    glob_match_with_captures(m.pat, input)
+}
+
+/// A single include or exclude rule inside a `GlobSet`.
+@derive(Eq, Show)
+pub struct GlobRule {
+    pub matcher: GlobMatcher
+    pub exclude: bool
+}
+
+/// Multi-pattern ordered glob matcher supporting include and exclude rules
+/// (last matching rule wins, similar to bundler and `.gitignore` filter lists).
+@derive(Eq, Show)
+pub struct GlobSet {
+    priv rules: Vec<GlobRule>
+}
+
+/// Create an empty `GlobSet`.
+pub fn GlobSet.new() -> GlobSet {
+    GlobSet { rules: Vec.new() }
+}
+
+/// Create an empty `GlobSet` with pre-allocated rule capacity.
+pub fn GlobSet.with_capacity(cap: u64) -> GlobSet {
+    GlobSet { rules: Vec.with_capacity(cap) }
+}
+
+/// Number of rules in this `GlobSet`.
+@inline(always)
+pub fn GlobSet.len(s: GlobSet) -> u64 {
+    s.rules.len()
+}
+
+/// True if this `GlobSet` contains no rules.
+@inline(always)
+pub fn GlobSet.is_empty(s: GlobSet) -> bool {
+    s.rules.is_empty()
+}
+
+/// Append an include pattern to this `GlobSet`.
+pub fn GlobSet.add(mut s: GlobSet, pattern: str) {
+    s.rules.push(GlobRule {
+        matcher: GlobMatcher.compile(pattern),
+        exclude: false,
+    })
+}
+
+/// Append an include pattern to this `GlobSet`.
+pub fn GlobSet.add_include(mut s: GlobSet, pattern: str) {
+    s.rules.push(GlobRule {
+        matcher: GlobMatcher.compile(pattern),
+        exclude: false,
+    })
+}
+
+/// Append an exclude pattern to this `GlobSet`.
+pub fn GlobSet.add_exclude(mut s: GlobSet, pattern: str) {
+    s.rules.push(GlobRule {
+        matcher: GlobMatcher.compile(pattern),
+        exclude: true,
+    })
+}
+
+/// Append a pre-compiled `GlobMatcher` as an include (`exclude: false`) or exclude
+/// (`exclude: true`) rule.
+pub fn GlobSet.add_matcher(mut s: GlobSet, move matcher: GlobMatcher, exclude: bool) {
+    s.rules.push(GlobRule {
+        matcher: matcher,
+        exclude: exclude,
+    })
+}
+
+/// Evaluate all include/exclude rules in order (last matching rule wins) against
+/// raw byte slice `input` with zero heap allocations.
+pub fn GlobSet.is_match_bytes(s: GlobSet, input: [u8]) -> bool {
+    let matched: bool = false
+    let n: u64 = s.rules.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Only evaluate rules that can flip the current verdict.
+        if s.rules[i].exclude == matched && s.rules[i].matcher.is_match_bytes(input) {
+            matched = !matched
+        }
+        i += 1u64
+    }
+    matched
+}
+
+/// Evaluate all include/exclude rules in order (last matching rule wins) against
+/// UTF-8 `input` with zero heap allocations.
+@inline(always)
+pub fn GlobSet.is_match(s: GlobSet, input: str) -> bool {
+    let ib: [u8] = input
+    s.is_match_bytes(ib)
+}
+
+/// Return the 0-based index of the first rule whose pattern matches `input`,
+/// ignoring include/exclude status, with zero heap allocations.
+pub fn GlobSet.first_match(s: GlobSet, input: str) -> Option<u64> {
+    let ib: [u8] = input
+    let n: u64 = s.rules.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.rules[i].matcher.is_match_bytes(ib) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Write the 0-based indices of all rules matching `input` into `out` with zero
+/// heap allocations, returning the total number of matching rules.
+pub fn GlobSet.matches_into(s: GlobSet, input: [u8], mut out: [u64]) -> u64 {
+    let n: u64 = s.rules.len()
+    let out_cap: u64 = out.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.rules[i].matcher.is_match_bytes(input) {
+            if count < out_cap {
+                out[count] = i
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Return the 0-based indices of all rules matching `input`.
+pub fn GlobSet.matches(s: GlobSet, input: str) -> Vec<u64> {
+    let ib: [u8] = input
+    let n: u64 = s.rules.len()
+    let out: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        if s.rules[i].matcher.is_match_bytes(ib) {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}

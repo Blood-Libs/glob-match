@@ -1,0 +1,140 @@
+/// Core types, constants, UTF-8 scalar decoding helpers, escape decoding, and
+/// globstar coalescing utilities for `glob_match`.
+namespace glob_match
+
+/// Maximum supported brace nesting depth (`{...}`), matching `glob-match 0.2.1`.
+pub const MAX_BRACES: u64 = 10u64
+
+/// Byte span `[start, end)` within the matched input captured by a dynamic glob
+/// construct (`*`, `**`, `?`, `[...]`, or `{...}`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Capture {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a `Capture` byte span `[start, end)`.
+@inline(always)
+pub fn Capture.new(start: u64, end: u64) -> Capture {
+    Capture { start: start, end: end }
+}
+
+/// Byte length of this capture (`end - start`).
+@inline(always)
+pub fn Capture.len(c: Capture) -> u64 {
+    c.end - c.start
+}
+
+/// True if this capture matched zero bytes (`start == end`).
+@inline(always)
+pub fn Capture.is_empty(c: Capture) -> bool {
+    c.start == c.end
+}
+
+/// Borrow the captured byte subslice from `input`.
+@inline(always)
+pub fn Capture.slice_bytes(c: Capture, input: [u8]) -> [u8] {
+    input[c.start..c.end]
+}
+
+/// Borrow the captured UTF-8 string slice from `input`.
+@inline(always)
+pub fn Capture.slice_str(c: Capture, input: str) -> view str {
+    input[c.start..c.end]
+}
+
+/// Decoded Unicode scalar value (or single raw byte fallback on invalid UTF-8)
+/// paired with its byte width (`1..=4`).
+@derive(Copy)
+priv struct DecodedChar {
+    priv codepoint: u32
+    priv width: u64
+}
+
+/// Decode one UTF-8 scalar value at `bytes[pos..]`, with an ASCII fast path.
+///
+/// If `bytes[pos..]` does not begin a valid UTF-8 sequence (for arbitrary raw
+/// byte slices passed to `glob_match_bytes`), returns the raw lead byte with
+/// width `1` without trapping.
+@inline(always)
+priv fn decode_utf8_at(bytes: [u8], pos: u64) -> DecodedChar {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return DecodedChar { codepoint: b0.to_u32(), width: 1u64 }
+    }
+    decode_utf8_slow(bytes, pos, b0)
+}
+
+@cold
+priv fn decode_utf8_slow(bytes: [u8], pos: u64, b0: u8) -> DecodedChar {
+    let n: u64 = bytes.len()
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && pos + 1u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            return DecodedChar { codepoint: cp, width: 2u64 }
+        }
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && pos + 2u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            // Reject overlong encodings (< 0x800) and UTF-16 surrogates (0xD800..=0xDFFF).
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                return DecodedChar { codepoint: cp, width: 3u64 }
+            }
+        }
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && pos + 3u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return DecodedChar { codepoint: cp, width: 4u64 }
+            }
+        }
+    }
+    DecodedChar { codepoint: b0.to_u32(), width: 1u64 }
+}
+
+/// Byte width (`1..=4`) of the UTF-8 character starting at `bytes[pos]`,
+/// falling back to `1` on invalid UTF-8 bytes.
+@inline(always)
+priv fn utf8_char_width(bytes: [u8], pos: u64) -> u64 {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return 1u64
+    }
+    decode_utf8_slow(bytes, pos, b0).width
+}
+
+/// Decode a single backslash-escaped ASCII byte matching `glob-match 0.2.1`
+/// (`\a` -> `'a'`, `\b` -> `0x08`, `\n` -> `0x0A`, `\r` -> `0x0D`, `\t` -> `0x09`).
+@inline(always)
+priv fn unescape_ascii_byte(b: u8) -> u8 {
+    match b {
+        0x61u8 => 0x61u8, // 'a' -> 'a' (exact glob-match 0.2.1 parity)
+        0x62u8 => 0x08u8, // 'b' -> backspace
+        0x6Eu8 => 0x0Au8, // 'n' -> LF
+        0x72u8 => 0x0Du8, // 'r' -> CR
+        0x74u8 => 0x09u8, // 't' -> TAB
+        _ => b,
+    }
+}
+
+/// Coalesce consecutive `/**` globstar segments into one, matching `glob-match 0.2.1`.
+@inline(always)
+priv fn skip_globstars(glob: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    let n: u64 = glob.len()
+    while i + 3u64 <= n && glob[i] == 0x2Fu8 && glob[i + 1u64] == 0x2Au8 && glob[i + 2u64] == 0x2Au8 {
+        i += 3u64
+    }
+    i
+}

@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation linear-time glob & brace-expansion pattern matcher
+/// with semantic parity against `glob-match 0.2.1` (`*`, `**` globstar, `?`,
+/// Unicode-aware `[abc]`/`[a-z]`/`[!a-z]`/`[^a-z]` character classes, nested
+/// `{a,b,c}` brace alternation up to 10 levels, leading `!` negation, `\` escaping,
+/// zero-allocation `glob_match_bytes` and `glob_match_captures_into`, owned
+/// `glob_match_with_captures`, pre-analyzed `GlobMatcher`, and multi-rule
+/// include/exclude `GlobSet`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "glob_match"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

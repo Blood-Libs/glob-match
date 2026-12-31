@@ -1,0 +1,1481 @@
+/// Zero-allocation linear-time glob & brace-expansion matcher engine with full
+/// `glob-match 0.2.1` semantic parity.
+///
+/// Based on Russ Cox's linear-time wildcard restart algorithm and Devon Govett's
+/// `glob-match 0.2.1` state machine, enhanced with:
+/// - Split no-brace register-only fast path (avoids initializing the 10-slot
+///   `BraceStack` on patterns without `{...}` or failing before `{`),
+/// - Tight literal prefix fast-scan rejecting non-matching prefixes immediately,
+/// - O(1) trailing `**` short-circuit and SIMD-backed trailing `*` separator scan,
+/// - Zero-allocation `glob_match`, `glob_match_bytes`, and `glob_match_captures_into`,
+/// - Unicode-aware `?` and `[...]` character classes with an ASCII fast path.
+namespace glob_match
+
+@derive(Copy)
+priv enum BraceSkip {
+    Invalid,
+    Comma,
+    EndBrace,
+}
+
+@derive(Copy)
+priv struct ClassMatch {
+    priv invalid: bool
+    priv matched: bool
+    priv next_gi: u64
+    priv next_pi: u64
+}
+
+@derive(Copy)
+priv struct BoolFrame {
+    priv gi: u32
+    priv pi: u32
+    priv wc_gi: u32
+    priv wc_pi: u32
+    priv gs_gi: u32
+    priv gs_pi: u32
+}
+
+@inline(always)
+priv fn BoolFrame.zero() -> BoolFrame {
+    BoolFrame {
+        gi: 0u32,
+        pi: 0u32,
+        wc_gi: 0u32,
+        wc_pi: 0u32,
+        gs_gi: 0u32,
+        gs_pi: 0u32,
+    }
+}
+
+@derive(Copy)
+priv struct CapFrame {
+    priv gi: u32
+    priv pi: u32
+    priv cap_idx: u32
+    priv wc_gi: u32
+    priv wc_pi: u32
+    priv wc_ci: u32
+    priv gs_gi: u32
+    priv gs_pi: u32
+    priv gs_ci: u32
+}
+
+@inline(always)
+priv fn CapFrame.zero() -> CapFrame {
+    CapFrame {
+        gi: 0u32,
+        pi: 0u32,
+        cap_idx: 0u32,
+        wc_gi: 0u32,
+        wc_pi: 0u32,
+        wc_ci: 0u32,
+        gs_gi: 0u32,
+        gs_pi: 0u32,
+        gs_ci: 0u32,
+    }
+}
+
+@derive(Copy)
+priv struct SkipBoolResult {
+    priv kind: BraceSkip
+    priv next_gi: u64
+}
+
+@derive(Copy)
+priv struct SkipCapResult {
+    priv kind: BraceSkip
+    priv next_gi: u64
+    priv cap_len: u64
+}
+
+/// Match a `[...]` character class starting at `glob[gi] == '['` against `path[pi..]`.
+///
+/// Supports `[abc]`, `[a-z]`, `[!a-z]` / `[^a-z]`, leading literal `]` (`[]]`, `[]-]`),
+/// trailing literal `-` (`[a-]`), backslash escapes inside brackets, and Unicode
+/// scalar ranges (`[α-ω]`) with an ASCII `< 0x80` fast path.
+@inline(always)
+priv fn match_char_class(glob: [u8], gi: u64, path: [u8], pi: u64) -> ClassMatch {
+    let glen: u64 = glob.len()
+    let i: u64 = gi + 1u64
+
+    let pb: u8 = path[pi]
+    let c_cp: u32 = pb.to_u32()
+    let c_len: u64 = 1u64
+    if pb >= 0x80u8 {
+        let dc: DecodedChar = decode_utf8_slow(path, pi, pb)
+        c_cp = dc.codepoint
+        c_len = dc.width
+    }
+
+    let neg: bool = false
+    if i < glen && (glob[i] == 0x5Eu8 || glob[i] == 0x21u8) {
+        neg = true
+        i += 1u64
+    }
+
+    let first: bool = true
+    let is_match: bool = false
+    while i < glen && (first || glob[i] != 0x5Du8) {
+        let b: u8 = glob[i]
+        let low_cp: u32 = 0u32
+        if b == 0x5Cu8 {
+            i += 1u64
+            if i >= glen {
+                return ClassMatch { invalid: true, matched: false, next_gi: i, next_pi: pi }
+            }
+            let eb: u8 = glob[i]
+            if eb < 0x80u8 {
+                low_cp = unescape_ascii_byte(eb).to_u32()
+                i += 1u64
+            } else {
+                let d: DecodedChar = decode_utf8_slow(glob, i, eb)
+                low_cp = d.codepoint
+                i += d.width
+            }
+        } else if b < 0x80u8 {
+            low_cp = b.to_u32()
+            i += 1u64
+        } else {
+            let d: DecodedChar = decode_utf8_slow(glob, i, b)
+            low_cp = d.codepoint
+            i += d.width
+        }
+
+        let high_cp: u32 = low_cp
+        if i + 1u64 < glen && glob[i] == 0x2Du8 && glob[i + 1u64] != 0x5Du8 {
+            i += 1u64
+            let hb: u8 = glob[i]
+            if hb == 0x5Cu8 {
+                i += 1u64
+                if i >= glen {
+                    return ClassMatch { invalid: true, matched: false, next_gi: i, next_pi: pi }
+                }
+                let heb: u8 = glob[i]
+                if heb < 0x80u8 {
+                    high_cp = unescape_ascii_byte(heb).to_u32()
+                    i += 1u64
+                } else {
+                    let d: DecodedChar = decode_utf8_slow(glob, i, heb)
+                    high_cp = d.codepoint
+                    i += d.width
+                }
+            } else if hb < 0x80u8 {
+                high_cp = hb.to_u32()
+                i += 1u64
+            } else {
+                let d: DecodedChar = decode_utf8_slow(glob, i, hb)
+                high_cp = d.codepoint
+                i += d.width
+            }
+        }
+
+        if low_cp <= c_cp && c_cp <= high_cp {
+            is_match = true
+        }
+        first = false
+    }
+
+    if i >= glen {
+        return ClassMatch { invalid: true, matched: false, next_gi: i, next_pi: pi }
+    }
+    i += 1u64
+    ClassMatch {
+        invalid: false,
+        matched: is_match != neg,
+        next_gi: i,
+        next_pi: pi + c_len,
+    }
+}
+
+priv fn skip_braces_bool(glob: [u8], start_gi: u64, stop_on_comma: bool) -> SkipBoolResult {
+    let glen: u64 = glob.len()
+    let i: u64 = start_gi
+    let braces: u64 = 1u64
+    let in_brackets: bool = false
+    while i < glen && braces > 0u64 {
+        let b: u8 = glob[i]
+        if b == 0x7Bu8 && !in_brackets {
+            braces += 1u64
+        } else if b == 0x7Du8 && !in_brackets {
+            braces -= 1u64
+        } else if b == 0x2Cu8 && stop_on_comma && braces == 1u64 && !in_brackets {
+            i += 1u64
+            return SkipBoolResult { kind: .Comma, next_gi: i }
+        } else if b == 0x5Bu8 && !in_brackets {
+            in_brackets = true
+        } else if b == 0x2Au8 && !in_brackets {
+            if i + 1u64 < glen && glob[i + 1u64] == 0x2Au8 {
+                i = skip_globstars(glob, i + 2u64) - 2u64
+                i += 1u64
+            }
+        } else if b == 0x5Du8 {
+            in_brackets = false
+        } else if b == 0x5Cu8 {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    if braces != 0u64 {
+        return SkipBoolResult { kind: .Invalid, next_gi: i }
+    }
+    SkipBoolResult { kind: .EndBrace, next_gi: i }
+}
+
+priv fn skip_braces_cap(
+    glob: [u8],
+    start_gi: u64,
+    pi: u64,
+    cur_cap_idx: u64,
+    cap_len_in: u64,
+    mut out: [Capture],
+    stop_on_comma: bool,
+) -> SkipCapResult {
+    let glen: u64 = glob.len()
+    let out_cap: u64 = out.len()
+    let i: u64 = start_gi
+    let braces: u64 = 1u64
+    let in_brackets: bool = false
+    let ci: u64 = cur_cap_idx + 1u64
+    let cap_len: u64 = cap_len_in
+
+    while i < glen && braces > 0u64 {
+        let b: u8 = glob[i]
+        if b == 0x7Bu8 && !in_brackets {
+            braces += 1u64
+        } else if b == 0x7Du8 && !in_brackets {
+            braces -= 1u64
+        } else if b == 0x2Cu8 && stop_on_comma && braces == 1u64 && !in_brackets {
+            i += 1u64
+            return SkipCapResult { kind: .Comma, next_gi: i, cap_len: cap_len }
+        } else if (b == 0x2Au8 || b == 0x3Fu8 || b == 0x5Bu8) && !in_brackets {
+            if b == 0x5Bu8 {
+                in_brackets = true
+            }
+            if ci < cap_len {
+                if ci < out_cap {
+                    out[ci] = Capture { start: pi, end: pi }
+                }
+            } else {
+                if cap_len < out_cap {
+                    out[cap_len] = Capture { start: pi, end: pi }
+                }
+                cap_len += 1u64
+            }
+            ci += 1u64
+            if b == 0x2Au8 {
+                if i + 1u64 < glen && glob[i + 1u64] == 0x2Au8 {
+                    i = skip_globstars(glob, i + 2u64) - 2u64
+                    i += 1u64
+                }
+            }
+        } else if b == 0x5Du8 {
+            in_brackets = false
+        } else if b == 0x5Cu8 {
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    if braces != 0u64 {
+        return SkipCapResult { kind: .Invalid, next_gi: i, cap_len: cap_len }
+    }
+    SkipCapResult { kind: .EndBrace, next_gi: i, cap_len: cap_len }
+}
+
+/// Check once on entering a `{` brace group that the opening brace at `open_gi`
+/// has a matching `}` (using the same bracket/escape rules as `skip_braces`),
+/// rejecting unclosed braces in O(n) instead of redundant nested retries.
+@inline(always)
+priv fn has_matching_close_brace(glob: [u8], open_gi: u64) -> bool {
+    let glen: u64 = glob.len()
+    let i: u64 = open_gi + 1u64
+    let braces: u64 = 1u64
+    let in_brackets: bool = false
+    while i < glen && braces > 0u64 {
+        let b: u8 = glob[i]
+        if b == 0x7Bu8 && !in_brackets {
+            braces += 1u64
+        } else if b == 0x7Du8 && !in_brackets {
+            braces -= 1u64
+        } else if b == 0x5Bu8 && !in_brackets {
+            in_brackets = true
+        } else if b == 0x5Du8 {
+            in_brackets = false
+        } else if b == 0x5Cu8 {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    braces == 0u64
+}
+
+/// Out-of-line brace-capable boolean matcher. Kept `@inline(never)` so the
+/// register-only no-brace fast path never spills the 240-byte `[BoolFrame; 10]`
+/// array onto its stack frame.
+@inline(never)
+priv fn match_bool_braces(
+    glob: [u8],
+    path: [u8],
+    gi_in: u64,
+    pi_in: u64,
+    wc_gi_in: u64,
+    wc_pi_in: u64,
+    gs_gi_in: u64,
+    gs_pi_in: u64,
+    negated: bool,
+) -> bool {
+    if !has_matching_close_brace(glob, gi_in) {
+        return false
+    }
+    let glen: u64 = glob.len()
+    let plen: u64 = path.len()
+    let gi: u64 = gi_in
+    let pi: u64 = pi_in
+    let wc_gi: u64 = wc_gi_in
+    let wc_pi: u64 = wc_pi_in
+    let gs_gi: u64 = gs_gi_in
+    let gs_pi: u64 = gs_pi_in
+
+    let stack: [BoolFrame; 10] = [BoolFrame.zero(); 10]
+    let depth: u64 = 0u64
+    let longest_brace_match: u64 = 0u64
+
+    while gi < glen || pi < plen {
+        if gi < glen {
+            let gb: u8 = glob[gi]
+            if gb == 0x2Au8 { // '*'
+                let is_globstar: bool = gi + 1u64 < glen && glob[gi + 1u64] == 0x2Au8
+                if is_globstar {
+                    gi = skip_globstars(glob, gi + 2u64) - 2u64
+                    if depth == 0u64 && gi + 2u64 == glen {
+                        return !negated
+                    }
+                }
+
+                wc_gi = gi
+                let step: u64 = if pi < plen && path[pi] >= 0x80u8 {
+                    utf8_char_width(path, pi)
+                } else {
+                    1u64
+                }
+                wc_pi = pi + step
+
+                if is_globstar {
+                    gi += 2u64
+                    if glen == gi {
+                        gs_gi = wc_gi
+                        gs_pi = wc_pi
+                    } else if (gi < 3u64 || glob[gi - 3u64] == 0x2Fu8) && glob[gi] == 0x2Fu8 {
+                        if pi == 0u64 || (pi < plen && path[pi - 1u64] == 0x2Fu8) {
+                            gi += 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                        } else if depth == 0u64 {
+                            let sep: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                            if sep == plen {
+                                return negated
+                            }
+                            pi = sep
+                            wc_pi = sep + 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                        } else {
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                        }
+                    }
+                } else {
+                    gi += 1u64
+                    if depth == 0u64 && gi == glen && gs_pi == 0u64 {
+                        if std.bytes.find_byte(path, pi, plen, 0x2Fu8) == plen {
+                            return !negated
+                        }
+                        return negated
+                    }
+                }
+
+                if gs_pi != wc_pi && pi < plen && path[pi] == 0x2Fu8 {
+                    if gs_pi > 0u64 && pi + 1u64 < plen {
+                        gi = gs_gi
+                        wc_gi = gs_gi
+                    } else {
+                        wc_pi = 0u64
+                    }
+                }
+
+                if depth > 0u64 && gi < glen && (glob[gi] == 0x2Cu8 || glob[gi] == 0x7Du8) {
+                    let sk: SkipBoolResult = skip_braces_bool(glob, gi, false)
+                    gi = sk.next_gi
+                    if sk.kind is .Invalid {
+                        return false
+                    }
+                }
+                continue
+            } else if gb == 0x3Fu8 { // '?'
+                if pi < plen && path[pi] != 0x2Fu8 {
+                    gi += 1u64
+                    let pb: u8 = path[pi]
+                    pi += if pb < 0x80u8 { 1u64 } else { utf8_char_width(path, pi) }
+                    continue
+                }
+            } else if gb == 0x5Bu8 { // '['
+                if pi < plen {
+                    let res: ClassMatch = match_char_class(glob, gi, path, pi)
+                    if res.invalid {
+                        return false
+                    }
+                    gi = res.next_gi
+                    if res.matched {
+                        pi = res.next_pi
+                        continue
+                    }
+                }
+            } else if gb == 0x7Bu8 { // '{'
+                if pi < plen {
+                    if depth >= MAX_BRACES {
+                        return false
+                    }
+                    stack[depth] = BoolFrame {
+                        gi: gi.to_u32(),
+                        pi: pi.to_u32(),
+                        wc_gi: wc_gi.to_u32(),
+                        wc_pi: wc_pi.to_u32(),
+                        gs_gi: gs_gi.to_u32(),
+                        gs_pi: gs_pi.to_u32(),
+                    }
+                    depth += 1u64
+                    gi += 1u64
+                    wc_gi = 0u64
+                    wc_pi = 0u64
+                    gs_gi = 0u64
+                    gs_pi = 0u64
+                    continue
+                }
+            } else if gb == 0x7Du8 && depth > 0u64 { // '}'
+                if pi > longest_brace_match {
+                    longest_brace_match = pi
+                }
+                gi += 1u64
+                depth -= 1u64
+                let fr: BoolFrame = stack[depth]
+                pi = longest_brace_match
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                if depth == 0u64 {
+                    longest_brace_match = 0u64
+                }
+                continue
+            } else if gb == 0x2Cu8 && depth > 0u64 { // ','
+                if pi > longest_brace_match {
+                    longest_brace_match = pi
+                }
+                pi = stack[depth - 1u64].pi.to_u64()
+                gi += 1u64
+                wc_gi = 0u64
+                wc_pi = 0u64
+                gs_gi = 0u64
+                gs_pi = 0u64
+                continue
+            } else if pi < plen {
+                let c: u8 = gb
+                if c == 0x5Cu8 {
+                    gi += 1u64
+                    if gi >= glen {
+                        return false
+                    }
+                    c = unescape_ascii_byte(glob[gi])
+                }
+                if path[pi] == c {
+                    if depth > 0u64 && gi > 0u64 && glob[gi - 1u64] == 0x7Du8 {
+                        longest_brace_match = pi
+                        depth -= 1u64
+                        let fr: BoolFrame = stack[depth]
+                        pi = longest_brace_match
+                        wc_gi = fr.wc_gi.to_u64()
+                        wc_pi = fr.wc_pi.to_u64()
+                        gs_gi = fr.gs_gi.to_u64()
+                        gs_pi = fr.gs_pi.to_u64()
+                        if depth == 0u64 {
+                            longest_brace_match = 0u64
+                        }
+                    }
+                    gi += 1u64
+                    pi += 1u64
+                    if c != 0x2Fu8 {
+                        gs_pi = 0u64
+                    }
+                    continue
+                }
+            }
+        }
+
+        if wc_pi > 0u64 && wc_pi <= plen {
+            gi = wc_gi
+            pi = wc_pi
+            continue
+        }
+
+        if depth > 0u64 {
+            let sk: SkipBoolResult = skip_braces_bool(glob, gi, true)
+            gi = sk.next_gi
+            match sk.kind {
+                .Invalid => return false,
+                .Comma => {
+                    pi = stack[depth - 1u64].pi.to_u64()
+                    continue
+                },
+                .EndBrace => {},
+            }
+
+            if longest_brace_match > 0u64 {
+                depth -= 1u64
+                let fr: BoolFrame = stack[depth]
+                pi = longest_brace_match
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                if depth == 0u64 {
+                    longest_brace_match = 0u64
+                }
+                continue
+            } else {
+                depth -= 1u64
+                let fr: BoolFrame = stack[depth]
+                gi = fr.gi.to_u64()
+                pi = fr.pi.to_u64()
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                if wc_pi > 0u64 && wc_pi <= plen {
+                    gi = wc_gi
+                    pi = wc_pi
+                    continue
+                }
+            }
+        }
+
+        return negated
+    }
+
+    !negated
+}
+
+/// Core boolean matcher from pre-scanned indices `(gi_in, pi_in)` after leading `!`
+/// and literal prefix. Zero stack arrays, register-only state machine.
+priv fn match_bool_from(
+    glob: [u8],
+    path: [u8],
+    gi_in: u64,
+    pi_in: u64,
+    negated: bool,
+) -> bool {
+    let glen: u64 = glob.len()
+    let plen: u64 = path.len()
+    let gi: u64 = gi_in
+    let pi: u64 = pi_in
+    let wc_gi: u64 = 0u64
+    let wc_pi: u64 = 0u64
+    let gs_gi: u64 = 0u64
+    let gs_pi: u64 = 0u64
+
+    while gi < glen || pi < plen {
+        if gi < glen {
+            let gb: u8 = glob[gi]
+            if gb == 0x2Au8 { // '*'
+                let is_globstar: bool = gi + 1u64 < glen && glob[gi + 1u64] == 0x2Au8
+                if is_globstar {
+                    gi = skip_globstars(glob, gi + 2u64) - 2u64
+                    if gi + 2u64 == glen {
+                        return !negated
+                    }
+                }
+
+                wc_gi = gi
+                let step: u64 = if pi < plen && path[pi] >= 0x80u8 {
+                    utf8_char_width(path, pi)
+                } else {
+                    1u64
+                }
+                wc_pi = pi + step
+
+                if is_globstar {
+                    gi += 2u64
+                    if (gi < 3u64 || glob[gi - 3u64] == 0x2Fu8) && glob[gi] == 0x2Fu8 {
+                        if pi == 0u64 || (pi < plen && path[pi - 1u64] == 0x2Fu8) {
+                            gi += 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                        } else {
+                            // glob[gi] is '/': jump directly to the next '/' in path.
+                            let sep: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                            if sep == plen {
+                                return negated
+                            }
+                            pi = sep
+                            wc_pi = sep + 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                        }
+                    }
+                } else {
+                    gi += 1u64
+                    if gi == glen && gs_pi == 0u64 {
+                        if std.bytes.find_byte(path, pi, plen, 0x2Fu8) == plen {
+                            return !negated
+                        }
+                        return negated
+                    }
+                    // Fast single-'*' jump to next required ASCII literal or '/'.
+                    if gi < glen {
+                        let nxt: u8 = glob[gi]
+                        if nxt == 0x2Fu8 && gs_pi == 0u64 {
+                            let sep: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                            if sep == plen {
+                                return negated
+                            }
+                            pi = sep
+                            wc_pi = 0u64
+                            continue
+                        } else if nxt < 0x80u8
+                            && nxt != 0x2Au8
+                            && nxt != 0x3Fu8
+                            && nxt != 0x5Bu8
+                            && nxt != 0x7Bu8
+                            && nxt != 0x5Cu8
+                            && nxt != 0x2Fu8
+                        {
+                            let k: u64 = pi
+                            while k < plen {
+                                let b: u8 = path[k]
+                                if b == nxt || b == 0x2Fu8 {
+                                    break
+                                }
+                                k += 1u64
+                            }
+                            if k == plen {
+                                return negated
+                            }
+                            pi = k
+                            wc_pi = k + 1u64
+                        }
+                    }
+                }
+
+                if gs_pi != wc_pi && pi < plen && path[pi] == 0x2Fu8 {
+                    if gs_pi > 0u64 && pi + 1u64 < plen {
+                        gi = gs_gi
+                        wc_gi = gs_gi
+                    } else {
+                        wc_pi = 0u64
+                    }
+                }
+                continue
+            } else if gb == 0x3Fu8 { // '?'
+                if pi < plen && path[pi] != 0x2Fu8 {
+                    gi += 1u64
+                    let pb: u8 = path[pi]
+                    pi += if pb < 0x80u8 { 1u64 } else { utf8_char_width(path, pi) }
+                    continue
+                }
+            } else if gb == 0x5Bu8 { // '['
+                if pi < plen {
+                    let res: ClassMatch = match_char_class(glob, gi, path, pi)
+                    if res.invalid {
+                        return false
+                    }
+                    gi = res.next_gi
+                    if res.matched {
+                        pi = res.next_pi
+                        continue
+                    }
+                }
+            } else if gb == 0x7Bu8 { // '{'
+                if pi < plen {
+                    return match_bool_braces(glob, path, gi, pi, wc_gi, wc_pi, gs_gi, gs_pi, negated)
+                }
+            } else if pi < plen {
+                let c: u8 = gb
+                if c == 0x5Cu8 {
+                    gi += 1u64
+                    if gi >= glen {
+                        return false
+                    }
+                    c = unescape_ascii_byte(glob[gi])
+                }
+                if path[pi] == c {
+                    gi += 1u64
+                    pi += 1u64
+                    if c != 0x2Fu8 {
+                        gs_pi = 0u64
+                    }
+                    continue
+                }
+            }
+        }
+
+        if wc_pi > 0u64 && wc_pi <= plen {
+            gi = wc_gi
+            pi = wc_pi
+            continue
+        }
+
+        return negated
+    }
+
+    !negated
+}
+
+/// Match `input` against `glob` on raw byte slices (`[u8]`) with zero heap
+/// allocations and linear-time execution.
+pub fn glob_match_bytes(glob: [u8], input: [u8]) -> bool {
+    let glen: u64 = glob.len()
+    let plen: u64 = input.len()
+    let gi: u64 = 0u64
+    let negated: bool = false
+
+    while gi < glen && glob[gi] == 0x21u8 {
+        negated = !negated
+        gi += 1u64
+    }
+
+    // Tight literal prefix fast-scan before the first metacharacter.
+    let pi: u64 = 0u64
+    while gi < glen {
+        let gb: u8 = glob[gi]
+        if gb == 0x2Au8 || gb == 0x3Fu8 || gb == 0x5Bu8 || gb == 0x7Bu8 || gb == 0x5Cu8 {
+            return match_bool_from(glob, input, gi, pi, negated)
+        }
+        if pi >= plen || input[pi] != gb {
+            return negated
+        }
+        gi += 1u64
+        pi += 1u64
+    }
+
+    if pi == plen { !negated } else { negated }
+}
+
+/// Match UTF-8 `input` against glob pattern `glob` with zero heap allocations
+/// and linear-time execution.
+@inline(always)
+pub fn glob_match(glob: str, input: str) -> bool {
+    let gb: [u8] = glob
+    let ib: [u8] = input
+    glob_match_bytes(gb, ib)
+}
+
+/// Out-of-line brace-capable capture matcher writing spans into `out`.
+@inline(never)
+priv fn match_cap_braces(
+    glob: [u8],
+    path: [u8],
+    gi_in: u64,
+    pi_in: u64,
+    cap_idx_in: u64,
+    cap_len_in: u64,
+    wc_gi_in: u64,
+    wc_pi_in: u64,
+    wc_ci_in: u64,
+    gs_gi_in: u64,
+    gs_pi_in: u64,
+    gs_ci_in: u64,
+    negated: bool,
+    mut out: [Capture],
+) -> Option<u64> {
+    if !has_matching_close_brace(glob, gi_in) {
+        return .None
+    }
+    let glen: u64 = glob.len()
+    let plen: u64 = path.len()
+    let out_cap: u64 = out.len()
+    let gi: u64 = gi_in
+    let pi: u64 = pi_in
+    let cap_idx: u64 = cap_idx_in
+    let cap_len: u64 = cap_len_in
+    let wc_gi: u64 = wc_gi_in
+    let wc_pi: u64 = wc_pi_in
+    let wc_ci: u64 = wc_ci_in
+    let gs_gi: u64 = gs_gi_in
+    let gs_pi: u64 = gs_pi_in
+    let gs_ci: u64 = gs_ci_in
+
+    let stack: [CapFrame; 10] = [CapFrame.zero(); 10]
+    let depth: u64 = 0u64
+    let longest_brace_match: u64 = 0u64
+
+    while gi < glen || pi < plen {
+        if gi < glen {
+            let gb: u8 = glob[gi]
+            if gb == 0x2Au8 { // '*'
+                let is_globstar: bool = gi + 1u64 < glen && glob[gi + 1u64] == 0x2Au8
+                if is_globstar {
+                    gi = skip_globstars(glob, gi + 2u64) - 2u64
+                }
+
+                if cap_len == 0u64 || gi != wc_gi {
+                    wc_ci = cap_idx
+                    if cap_idx < cap_len {
+                        if cap_idx < out_cap {
+                            out[cap_idx] = Capture { start: pi, end: pi }
+                        }
+                    } else {
+                        if cap_len < out_cap {
+                            out[cap_len] = Capture { start: pi, end: pi }
+                        }
+                        cap_len += 1u64
+                    }
+                } else if cap_idx < cap_len && cap_idx < out_cap {
+                    out[cap_idx].end = pi
+                }
+
+                wc_gi = gi
+                let step: u64 = if pi < plen && path[pi] >= 0x80u8 {
+                    utf8_char_width(path, pi)
+                } else {
+                    1u64
+                }
+                wc_pi = pi + step
+
+                if is_globstar {
+                    gi += 2u64
+                    if glen == gi {
+                        gs_gi = wc_gi
+                        gs_pi = wc_pi
+                        gs_ci = wc_ci
+                    } else if (gi < 3u64 || glob[gi - 3u64] == 0x2Fu8) && glob[gi] == 0x2Fu8 {
+                        if pi == 0u64 || (pi < plen && path[pi - 1u64] == 0x2Fu8) {
+                            if cap_idx < cap_len {
+                                cap_idx += 1u64
+                            }
+                            gi += 1u64
+                        }
+                        gs_gi = wc_gi
+                        gs_pi = wc_pi
+                        gs_ci = wc_ci
+                    }
+                } else {
+                    gi += 1u64
+                }
+
+                if gs_pi != wc_pi && pi < plen && path[pi] == 0x2Fu8 {
+                    if gs_pi > 0u64 && pi + 1u64 < plen {
+                        gi = gs_gi
+                        cap_idx = gs_ci
+                        wc_gi = gs_gi
+                        wc_ci = gs_ci
+                    } else {
+                        wc_pi = 0u64
+                    }
+                }
+
+                if depth > 0u64 && gi < glen && (glob[gi] == 0x2Cu8 || glob[gi] == 0x7Du8) {
+                    let sk: SkipCapResult = skip_braces_cap(glob, gi, pi, cap_idx, cap_len, mut out, false)
+                    gi = sk.next_gi
+                    cap_len = sk.cap_len
+                    if sk.kind is .Invalid {
+                        return .None
+                    }
+                }
+                continue
+            } else if gb == 0x3Fu8 { // '?'
+                if pi < plen && path[pi] != 0x2Fu8 {
+                    let pb: u8 = path[pi]
+                    let cw: u64 = if pb < 0x80u8 { 1u64 } else { utf8_char_width(path, pi) }
+                    if cap_idx < cap_len {
+                        cap_idx += 1u64
+                    }
+                    if cap_idx < cap_len {
+                        if cap_idx < out_cap {
+                            out[cap_idx] = Capture { start: pi, end: pi + cw }
+                        }
+                    } else {
+                        if cap_len < out_cap {
+                            out[cap_len] = Capture { start: pi, end: pi + cw }
+                        }
+                        cap_len += 1u64
+                    }
+                    cap_idx += 1u64
+                    gi += 1u64
+                    pi += cw
+                    continue
+                }
+            } else if gb == 0x5Bu8 { // '['
+                if pi < plen {
+                    let res: ClassMatch = match_char_class(glob, gi, path, pi)
+                    if res.invalid {
+                        return .None
+                    }
+                    gi = res.next_gi
+                    if res.matched {
+                        if cap_idx < cap_len {
+                            cap_idx += 1u64
+                        }
+                        if cap_idx < cap_len {
+                            if cap_idx < out_cap {
+                                out[cap_idx] = Capture { start: pi, end: res.next_pi }
+                            }
+                        } else {
+                            if cap_len < out_cap {
+                                out[cap_len] = Capture { start: pi, end: res.next_pi }
+                            }
+                            cap_len += 1u64
+                        }
+                        cap_idx += 1u64
+                        pi = res.next_pi
+                        continue
+                    }
+                }
+            } else if gb == 0x7Bu8 { // '{'
+                if pi < plen {
+                    if depth >= MAX_BRACES {
+                        return .None
+                    }
+                    if cap_idx < cap_len {
+                        cap_idx += 1u64
+                    }
+                    if cap_idx < cap_len {
+                        if cap_idx < out_cap {
+                            out[cap_idx] = Capture { start: pi, end: pi }
+                        }
+                    } else {
+                        if cap_len < out_cap {
+                            out[cap_len] = Capture { start: pi, end: pi }
+                        }
+                        cap_len += 1u64
+                    }
+                    stack[depth] = CapFrame {
+                        gi: gi.to_u32(),
+                        pi: pi.to_u32(),
+                        cap_idx: cap_idx.to_u32(),
+                        wc_gi: wc_gi.to_u32(),
+                        wc_pi: wc_pi.to_u32(),
+                        wc_ci: wc_ci.to_u32(),
+                        gs_gi: gs_gi.to_u32(),
+                        gs_pi: gs_pi.to_u32(),
+                        gs_ci: gs_ci.to_u32(),
+                    }
+                    depth += 1u64
+                    gi += 1u64
+                    cap_idx += 1u64
+                    wc_gi = 0u64
+                    wc_pi = 0u64
+                    wc_ci = 0u64
+                    gs_gi = 0u64
+                    gs_pi = 0u64
+                    gs_ci = 0u64
+                    continue
+                }
+            } else if gb == 0x7Du8 && depth > 0u64 { // '}'
+                if pi > longest_brace_match {
+                    longest_brace_match = pi
+                }
+                gi += 1u64
+                depth -= 1u64
+                let fr: CapFrame = stack[depth]
+                pi = longest_brace_match
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                wc_ci = fr.wc_ci.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                gs_ci = fr.gs_ci.to_u64()
+                cap_idx = fr.cap_idx.to_u64()
+                if depth == 0u64 {
+                    longest_brace_match = 0u64
+                }
+                if cap_idx < cap_len && cap_idx < out_cap {
+                    out[cap_idx].end = pi
+                }
+                cap_idx = cap_len
+                continue
+            } else if gb == 0x2Cu8 && depth > 0u64 { // ','
+                if pi > longest_brace_match {
+                    longest_brace_match = pi
+                }
+                pi = stack[depth - 1u64].pi.to_u64()
+                gi += 1u64
+                wc_gi = 0u64
+                wc_pi = 0u64
+                wc_ci = 0u64
+                gs_gi = 0u64
+                gs_pi = 0u64
+                gs_ci = 0u64
+                continue
+            } else if pi < plen {
+                let c: u8 = gb
+                if c == 0x5Cu8 {
+                    gi += 1u64
+                    if gi >= glen {
+                        return .None
+                    }
+                    c = unescape_ascii_byte(glob[gi])
+                }
+                if path[pi] == c {
+                    if cap_idx < cap_len {
+                        cap_idx += 1u64
+                    }
+                    if depth > 0u64 && gi > 0u64 && glob[gi - 1u64] == 0x7Du8 {
+                        longest_brace_match = pi
+                        depth -= 1u64
+                        let fr: CapFrame = stack[depth]
+                        pi = longest_brace_match
+                        wc_gi = fr.wc_gi.to_u64()
+                        wc_pi = fr.wc_pi.to_u64()
+                        wc_ci = fr.wc_ci.to_u64()
+                        gs_gi = fr.gs_gi.to_u64()
+                        gs_pi = fr.gs_pi.to_u64()
+                        gs_ci = fr.gs_ci.to_u64()
+                        cap_idx = fr.cap_idx.to_u64()
+                        if depth == 0u64 {
+                            longest_brace_match = 0u64
+                        }
+                        if cap_idx < cap_len && cap_idx < out_cap {
+                            out[cap_idx].end = pi
+                        }
+                        cap_idx = cap_len
+                    }
+                    gi += 1u64
+                    pi += 1u64
+                    if c != 0x2Fu8 {
+                        gs_pi = 0u64
+                    }
+                    continue
+                }
+            }
+        }
+
+        if wc_pi > 0u64 && wc_pi <= plen {
+            gi = wc_gi
+            pi = wc_pi
+            cap_idx = wc_ci
+            continue
+        }
+
+        if depth > 0u64 {
+            let sk: SkipCapResult = skip_braces_cap(glob, gi, pi, cap_idx, cap_len, mut out, true)
+            gi = sk.next_gi
+            cap_len = sk.cap_len
+            match sk.kind {
+                .Invalid => return .None,
+                .Comma => {
+                    pi = stack[depth - 1u64].pi.to_u64()
+                    continue
+                },
+                .EndBrace => {},
+            }
+
+            if longest_brace_match > 0u64 {
+                depth -= 1u64
+                let fr: CapFrame = stack[depth]
+                pi = longest_brace_match
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                wc_ci = fr.wc_ci.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                gs_ci = fr.gs_ci.to_u64()
+                cap_idx = fr.cap_idx.to_u64()
+                if depth == 0u64 {
+                    longest_brace_match = 0u64
+                }
+                if cap_idx < cap_len && cap_idx < out_cap {
+                    out[cap_idx].end = pi
+                }
+                cap_idx = cap_len
+                continue
+            } else {
+                depth -= 1u64
+                let fr: CapFrame = stack[depth]
+                gi = fr.gi.to_u64()
+                pi = fr.pi.to_u64()
+                cap_idx = fr.cap_idx.to_u64()
+                wc_gi = fr.wc_gi.to_u64()
+                wc_pi = fr.wc_pi.to_u64()
+                wc_ci = fr.wc_ci.to_u64()
+                gs_gi = fr.gs_gi.to_u64()
+                gs_pi = fr.gs_pi.to_u64()
+                gs_ci = fr.gs_ci.to_u64()
+                if cap_idx < cap_len {
+                    cap_len = cap_idx
+                }
+                if wc_pi > 0u64 && wc_pi <= plen {
+                    gi = wc_gi
+                    pi = wc_pi
+                    cap_idx = wc_ci
+                    continue
+                }
+            }
+        }
+
+        return if negated { .Some(cap_len) } else { .None }
+    }
+
+    if depth > 0u64 && gi > 0u64 && glob[gi - 1u64] == 0x7Du8 {
+        let saved_ci: u64 = stack[depth - 1u64].cap_idx.to_u64()
+        if saved_ci < cap_len && saved_ci < out_cap {
+            out[saved_ci].end = pi
+        }
+    }
+
+    if !negated { .Some(cap_len) } else { .None }
+}
+
+/// Core capture matcher from pre-scanned indices `(gi_in, pi_in)` writing spans
+/// into `out` with zero heap allocations.
+priv fn match_cap_from(
+    glob: [u8],
+    path: [u8],
+    gi_in: u64,
+    pi_in: u64,
+    negated: bool,
+    mut out: [Capture],
+) -> Option<u64> {
+    let glen: u64 = glob.len()
+    let plen: u64 = path.len()
+    let out_cap: u64 = out.len()
+    let gi: u64 = gi_in
+    let pi: u64 = pi_in
+    let cap_idx: u64 = 0u64
+    let cap_len: u64 = 0u64
+    let wc_gi: u64 = 0u64
+    let wc_pi: u64 = 0u64
+    let wc_ci: u64 = 0u64
+    let gs_gi: u64 = 0u64
+    let gs_pi: u64 = 0u64
+    let gs_ci: u64 = 0u64
+
+    while gi < glen || pi < plen {
+        if gi < glen {
+            let gb: u8 = glob[gi]
+            if gb == 0x2Au8 { // '*'
+                let is_globstar: bool = gi + 1u64 < glen && glob[gi + 1u64] == 0x2Au8
+                if is_globstar {
+                    gi = skip_globstars(glob, gi + 2u64) - 2u64
+                    if gi + 2u64 == glen {
+                        if cap_len == 0u64 || gi != wc_gi {
+                            if cap_idx < cap_len {
+                                if cap_idx < out_cap {
+                                    out[cap_idx] = Capture { start: pi, end: plen }
+                                }
+                            } else {
+                                if cap_len < out_cap {
+                                    out[cap_len] = Capture { start: pi, end: plen }
+                                }
+                                cap_len += 1u64
+                            }
+                        } else if cap_idx < cap_len && cap_idx < out_cap {
+                            out[cap_idx].end = plen
+                        }
+                        return if !negated { .Some(cap_len) } else { .None }
+                    }
+                }
+
+                if cap_len == 0u64 || gi != wc_gi {
+                    wc_ci = cap_idx
+                    if cap_idx < cap_len {
+                        if cap_idx < out_cap {
+                            out[cap_idx] = Capture { start: pi, end: pi }
+                        }
+                    } else {
+                        if cap_len < out_cap {
+                            out[cap_len] = Capture { start: pi, end: pi }
+                        }
+                        cap_len += 1u64
+                    }
+                } else if cap_idx < cap_len && cap_idx < out_cap {
+                    out[cap_idx].end = pi
+                }
+
+                wc_gi = gi
+                let step: u64 = if pi < plen && path[pi] >= 0x80u8 {
+                    utf8_char_width(path, pi)
+                } else {
+                    1u64
+                }
+                wc_pi = pi + step
+
+                if is_globstar {
+                    gi += 2u64
+                    if (gi < 3u64 || glob[gi - 3u64] == 0x2Fu8) && glob[gi] == 0x2Fu8 {
+                        if pi == 0u64 || (pi < plen && path[pi - 1u64] == 0x2Fu8) {
+                            if cap_idx < cap_len {
+                                cap_idx += 1u64
+                            }
+                            gi += 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                            gs_ci = wc_ci
+                        } else {
+                            let sep: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                            if sep == plen {
+                                if cap_idx < cap_len && cap_idx < out_cap {
+                                    out[cap_idx].end = plen
+                                }
+                                return if negated { .Some(cap_len) } else { .None }
+                            }
+                            if cap_idx < cap_len && cap_idx < out_cap {
+                                out[cap_idx].end = sep
+                            }
+                            pi = sep
+                            wc_pi = sep + 1u64
+                            gs_gi = wc_gi
+                            gs_pi = wc_pi
+                            gs_ci = wc_ci
+                        }
+                    }
+                } else {
+                    gi += 1u64
+                    if gi == glen && gs_pi == 0u64 {
+                        let sep_at: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                        if sep_at == plen {
+                            if cap_idx < cap_len && cap_idx < out_cap {
+                                out[cap_idx].end = plen
+                            }
+                            return if !negated { .Some(cap_len) } else { .None }
+                        }
+                        // Exact parity on negated trailing '*' failure: capture stops at separator
+                        if cap_idx < cap_len && cap_idx < out_cap {
+                            out[cap_idx].end = sep_at
+                        }
+                        return if negated { .Some(cap_len) } else { .None }
+                    }
+                    // Fast single-'*' jump to next required ASCII literal or '/'.
+                    if gi < glen {
+                        let nxt: u8 = glob[gi]
+                        if nxt == 0x2Fu8 && gs_pi == 0u64 {
+                            let sep: u64 = std.bytes.find_byte(path, pi, plen, 0x2Fu8)
+                            if sep == plen {
+                                if cap_idx < cap_len && cap_idx < out_cap {
+                                    out[cap_idx].end = plen
+                                }
+                                return if negated { .Some(cap_len) } else { .None }
+                            }
+                            if cap_idx < cap_len && cap_idx < out_cap {
+                                out[cap_idx].end = sep
+                            }
+                            pi = sep
+                            wc_pi = 0u64
+                            continue
+                        } else if nxt < 0x80u8
+                            && nxt != 0x2Au8
+                            && nxt != 0x3Fu8
+                            && nxt != 0x5Bu8
+                            && nxt != 0x7Bu8
+                            && nxt != 0x5Cu8
+                            && nxt != 0x2Fu8
+                        {
+                            let k: u64 = pi
+                            while k < plen {
+                                let b: u8 = path[k]
+                                if b == nxt || b == 0x2Fu8 {
+                                    break
+                                }
+                                k += 1u64
+                            }
+                            if k == plen {
+                                if cap_idx < cap_len && cap_idx < out_cap {
+                                    out[cap_idx].end = plen
+                                }
+                                return if negated { .Some(cap_len) } else { .None }
+                            }
+                            if cap_idx < cap_len && cap_idx < out_cap {
+                                out[cap_idx].end = k
+                            }
+                            pi = k
+                            wc_pi = k + 1u64
+                        }
+                    }
+                }
+
+                if gs_pi != wc_pi && pi < plen && path[pi] == 0x2Fu8 {
+                    if gs_pi > 0u64 && pi + 1u64 < plen {
+                        gi = gs_gi
+                        cap_idx = gs_ci
+                        wc_gi = gs_gi
+                        wc_ci = gs_ci
+                    } else {
+                        wc_pi = 0u64
+                    }
+                }
+                continue
+            } else if gb == 0x3Fu8 { // '?'
+                if pi < plen && path[pi] != 0x2Fu8 {
+                    let pb: u8 = path[pi]
+                    let cw: u64 = if pb < 0x80u8 { 1u64 } else { utf8_char_width(path, pi) }
+                    if cap_idx < cap_len {
+                        cap_idx += 1u64
+                    }
+                    if cap_idx < cap_len {
+                        if cap_idx < out_cap {
+                            out[cap_idx] = Capture { start: pi, end: pi + cw }
+                        }
+                    } else {
+                        if cap_len < out_cap {
+                            out[cap_len] = Capture { start: pi, end: pi + cw }
+                        }
+                        cap_len += 1u64
+                    }
+                    cap_idx += 1u64
+                    gi += 1u64
+                    pi += cw
+                    continue
+                }
+            } else if gb == 0x5Bu8 { // '['
+                if pi < plen {
+                    let res: ClassMatch = match_char_class(glob, gi, path, pi)
+                    if res.invalid {
+                        return .None
+                    }
+                    gi = res.next_gi
+                    if res.matched {
+                        if cap_idx < cap_len {
+                            cap_idx += 1u64
+                        }
+                        if cap_idx < cap_len {
+                            if cap_idx < out_cap {
+                                out[cap_idx] = Capture { start: pi, end: res.next_pi }
+                            }
+                        } else {
+                            if cap_len < out_cap {
+                                out[cap_len] = Capture { start: pi, end: res.next_pi }
+                            }
+                            cap_len += 1u64
+                        }
+                        cap_idx += 1u64
+                        pi = res.next_pi
+                        continue
+                    }
+                }
+            } else if gb == 0x7Bu8 { // '{'
+                if pi < plen {
+                    return match_cap_braces(
+                        glob,
+                        path,
+                        gi,
+                        pi,
+                        cap_idx,
+                        cap_len,
+                        wc_gi,
+                        wc_pi,
+                        wc_ci,
+                        gs_gi,
+                        gs_pi,
+                        gs_ci,
+                        negated,
+                        mut out,
+                    )
+                }
+            } else if pi < plen {
+                let c: u8 = gb
+                if c == 0x5Cu8 {
+                    gi += 1u64
+                    if gi >= glen {
+                        return .None
+                    }
+                    c = unescape_ascii_byte(glob[gi])
+                }
+                if path[pi] == c {
+                    if cap_idx < cap_len {
+                        cap_idx += 1u64
+                    }
+                    gi += 1u64
+                    pi += 1u64
+                    if c != 0x2Fu8 {
+                        gs_pi = 0u64
+                    }
+                    continue
+                }
+            }
+        }
+
+        if wc_pi > 0u64 && wc_pi <= plen {
+            gi = wc_gi
+            pi = wc_pi
+            cap_idx = wc_ci
+            continue
+        }
+
+        return if negated { .Some(cap_len) } else { .None }
+    }
+
+    if !negated { .Some(cap_len) } else { .None }
+}
+
+/// Match `input` against `glob` on raw byte slices, writing capture byte spans
+/// directly into caller-supplied `out` with **zero heap allocations**.
+///
+/// Returns `.Some(total_captures)` on a match (populating `out[0..min(total_captures, out.len())]`)
+/// and `.None` on a non-match. Passing a smaller or empty `out` never traps; callers
+/// can check `total_captures <= out.len()` to verify all captures fit.
+pub fn glob_match_captures_into(glob: [u8], input: [u8], mut out: [Capture]) -> Option<u64> {
+    let glen: u64 = glob.len()
+    let plen: u64 = input.len()
+    let gi: u64 = 0u64
+    let negated: bool = false
+
+    while gi < glen && glob[gi] == 0x21u8 {
+        negated = !negated
+        gi += 1u64
+    }
+
+    let pi: u64 = 0u64
+    while gi < glen {
+        let gb: u8 = glob[gi]
+        if gb == 0x2Au8 || gb == 0x3Fu8 || gb == 0x5Bu8 || gb == 0x7Bu8 || gb == 0x5Cu8 {
+            return match_cap_from(glob, input, gi, pi, negated, mut out)
+        }
+        if pi >= plen || input[pi] != gb {
+            return if negated { .Some(0u64) } else { .None }
+        }
+        gi += 1u64
+        pi += 1u64
+    }
+
+    let matched: bool = if pi == plen { !negated } else { negated }
+    if matched { .Some(0u64) } else { .None }
+}
+
+/// Match UTF-8 `input` against `glob` and return all captured wildcard/class/brace
+/// byte spans on match, or `.None` on non-match.
+///
+/// Performs **0 heap allocations** on non-matches by matching first into a 32-slot
+/// stack buffer and allocating a single exact-sized `Vec<Capture>` only when matched.
+pub fn glob_match_with_captures(glob: str, input: str) -> Option<Vec<Capture>> {
+    let gb: [u8] = glob
+    let ib: [u8] = input
+    let stack_buf: [Capture; 32] = [Capture { start: 0u64, end: 0u64 }; 32]
+    let .Some(count) = glob_match_captures_into(gb, ib, mut stack_buf) else {
+        return .None
+    }
+    if count <= 32u64 {
+        let res: Vec<Capture> = Vec.with_capacity(count)
+        let i: u64 = 0u64
+        while i < count {
+            res.push(stack_buf[i])
+            i += 1u64
+        }
+        return .Some(res)
+    }
+    let res: Vec<Capture> = Vec.filled(count, Capture { start: 0u64, end: 0u64 })
+    let _ = glob_match_captures_into(gb, ib, mut res.view_of_mut())
+    .Some(res)
+}
+
+/// Convenience helper: materialize owned `str` values from a list of `Capture`
+/// spans against `input`.
+pub fn extract_captures(input: str, captures: [Capture]) -> Vec<str> {
+    let n: u64 = captures.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: Capture = captures[i]
+        out.push(input[c.start..c.end].clone())
+        i += 1u64
+    }
+    out
+}
