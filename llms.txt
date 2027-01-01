@@ -1,0 +1,24 @@
+# glob-match (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep linear-time glob, globstar & brace-expansion pattern matcher with captures + GlobMatcher/GlobSet: SIMD jumps, @budget(max_heap_allocs: 0) & 100% glob-match 0.2.1 parity
+
+- Version: v0.1.0
+- Package name: glob_match
+- Install: `blood pkg add github:Blood-Libs/glob-match@v0.1.0 --name glob_match`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/glob-match
+- Docs: https://blood-libs.github.io/glob-match/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.649 ms vs Rust 1.325 ms (2.04x Rust/Blood)
+- WASM32: Blood 0.807 ms vs Rust 1.711 ms
+- Native ELF: Blood 172.9 KiB vs Rust 305.6 KiB (-43%)
+- Peak RSS: Blood 1628 KiB vs Rust 1972 KiB (-17%)
+
+## Modules (3 source files, 3972 LOC, 5 pub fn)
+- `compiled.blood` (417 LOC, 0 pub fn, 3 pub types)
+- `matcher.blood` (1481 LOC, 5 pub fn, 0 pub types)
+- `types.blood` (140 LOC, 0 pub fn, 2 pub types)
